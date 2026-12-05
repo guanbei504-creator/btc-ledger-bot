@@ -12,6 +12,8 @@
 //     每次买入总持仓 E 的 50%, 最多同时持有 2 个资产(合计最多约 100% 仓位)。
 //   - 出场(卖 100%): 距持仓峰值回落 3% 的 trailing stop, 或较入场价跌 6% 的硬止损,
 //     或 24 步动量 < -1.2%, 或收盘跌破 EMA 且 24 步动量转负。卖出后该资产冷却 8 步。
+//   - 分批止盈: 某仓位浮盈超过 7% 时先卖出总持仓 E 的 25%(约该仓位的一半),
+//     锁定一半利润、降低末段回撤; 剩余仓位继续按上述出场规则持有, 每仓位只止盈一次。
 //   - 影子账本: 以 BigInt 精确复现引擎的整数算术(买入 spend=floor(E*pct/100),
 //     0.3% 手续费, 下根 K 线开盘价成交), 只发一定会成交的单, 绝不发无效单。
 //   - 无随机性: 同一输入必得同一输出, 两遍运行逐行一致。
@@ -36,6 +38,8 @@ const P = {
   exitThr: -0.012, // 出场: 快动量阈值(log)
   trail: 0.03, // trailing stop: 距峰值回落比例
   sl: 0.06, // 硬止损: 较入场价下跌比例
+  scaleThr: 0.07, // 分批止盈: 浮盈(log 差)超过该值时卖出一半仓位
+  scalePct: 25, // 分批止盈卖出占总持仓 E 的百分比(仓位为 50% 时即卖一半)
   buyPct: 50, // 每次买入占总持仓 E 的百分比
   maxPos: 2, // 最多同时持有资产数
   cool: 8, // 卖出后同资产再入场冷却(步)
@@ -113,6 +117,7 @@ const closes = new Map<string, number[]>(); // 每资产 log 收盘价
 const ema = new Map<string, number>(); // 每资产 log 收盘价的 EMA
 const entry = new Map<string, number>(); // 每资产入场 log 收盘价
 const peak = new Map<string, number>(); // 每资产持仓以来最高 log 收盘价
+const scaled = new Set<string>(); // 每资产是否已分批止盈过(每仓位一次)
 const coolUntil = new Map<string, number>(); // 每资产冷却到第几步
 let step = -1;
 let lastT = -1;
@@ -140,6 +145,7 @@ function exitPos(asset: string, t: number): object {
   if (d !== null) {
     entry.delete(asset);
     peak.delete(asset);
+    scaled.delete(asset);
     coolUntil.set(asset, step + P.cool);
     return d;
   }
@@ -194,6 +200,13 @@ function decide(line: string): object {
       if (lc < peak.get(a)! - Math.log(1 + P.trail)) return exitPos(a, tt);
       if (lc < entry.get(a)! - Math.log(1 + P.sl)) return exitPos(a, tt);
       if ((!aboveTrend && momF < 0) || momF < P.exitThr) return exitPos(a, tt);
+      if (!scaled.has(a) && lc - entry.get(a)! > P.scaleThr) {
+        const d = sh.sell(a, tt, P.scalePct);
+        if (d !== null) {
+          scaled.add(a);
+          return d;
+        }
+      }
     }
     if (peak.has(a)) peak.set(a, Math.max(peak.get(a)!, lc));
     return { action: 'hold' };
@@ -206,6 +219,7 @@ function decide(line: string): object {
     if (d !== null) {
       entry.set(a, lc);
       peak.set(a, lc);
+      scaled.delete(a);
       return d;
     }
   }
